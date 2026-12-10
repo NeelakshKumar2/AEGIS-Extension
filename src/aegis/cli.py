@@ -6,7 +6,7 @@ import random
 import sys
 from pathlib import Path
 
-from . import doctor, evaluate as ev, export, graph as g, impact, pipeline, rank
+from . import doctor, evaluate as ev, evidence as evi, export, graph as g, impact, pipeline, rank
 from .oracle import evaluate, run_workload
 from .parser import build_graph
 from .validate import check_invariants, graph_digest
@@ -170,6 +170,44 @@ def cmd_rank(a):
         print(f"{i:3d}. {r['file']}   graph_dist={d}  cochange={r['conf']:.2f} (n={r['support']})")
 
 
+def cmd_evidence(a):
+    """Objective 3: retrieve the minimal evidence for one commit instead of the whole repo."""
+    cfg = _cfg(a)
+    if a.with_imports and "imports" not in cfg.edge_types:
+        cfg = impact.Config(max_depth=cfg.max_depth, max_files=cfg.max_files, sources=cfg.sources,
+                            edge_types=tuple(list(cfg.edge_types) + ["imports"]))
+    budget = evi.Budget(max_chars=a.budget, max_snippets=a.snippets, max_files=a.pack_files,
+                        max_nodes_per_file=a.per_file)
+    w = rank.Weights(**json.load(open(a.weights))["weights"]) if a.weights else rank.Weights()
+    pack = evi.evidence_for_commit(a.repo, a.commit, cfg, _opts(a), budget, w, a.history)
+    if isinstance(pack, dict):
+        raise SystemExit(f"skipped: {pack['skipped']}")
+    m = pack.metrics
+    if a.out or a.json:
+        evi.write(pack, a.out, a.json)
+    if a.print_pack:
+        print(evi.render(pack))
+    print(f"commit {pack.commit[:10]}  {pack.subject}")
+    print(f"query file: {pack.query_file}")
+    print(f"retrieved: {m['retrieved_files']}/{m['repo_files']} files ({m['file_share']:.1%}), "
+          f"{m['retrieved_lines']}/{m['repo_lines']} lines, "
+          f"{m['retrieved_chars']}/{m['repo_chars']} chars ({m['char_share']:.1%})")
+    print(f"context reduction vs whole repo: {m['context_reduction']:.1%}  "
+          f"(~{m['est_tokens']} tokens instead of ~{m['est_tokens_whole_repo']})")
+    print(f"snippets: {m['seed_snippets']} seed + {m['evidence_snippets']} evidence, "
+          f"{m['mentioned_files']} files named only")
+    if "truth_recall" in m:
+        print(f"truth files retrieved: {m['truth_retrieved']}/{m['truth_files']} "
+              f"({m['truth_recall']:.0%}); including named-only: "
+              f"{m['truth_recall_incl_mentioned']:.0%}")
+    for s in pack.evidence[:a.top]:
+        print(f"  - {s.node}  <- {s.why}")
+    if a.out:
+        print(f"pack -> {a.out}")
+    if a.json:
+        print(f"json -> {a.json}")
+
+
 def cmd_doctor(a):
     res = doctor.check(a.repo, a.window)
     print(doctor.format_report(res))
@@ -245,6 +283,23 @@ def main(argv=None):
     p.add_argument("--train-frac", type=float, default=0.5)
     p.add_argument("--out")
     p.set_defaults(fn=cmd_evaluate)
+    p = sub.add_parser("evidence", help="Objective 3: minimal evidence pack for one commit")
+    _common(p)
+    p.add_argument("--commit", default="HEAD")
+    p.add_argument("--budget", type=int, default=20000,
+                   help="character budget for retrieved source")
+    p.add_argument("--snippets", type=int, default=25, help="max evidence snippets")
+    p.add_argument("--pack-files", type=int, default=12, help="max distinct evidence files")
+    p.add_argument("--per-file", type=int, default=3, help="max definitions retrieved per file")
+    p.add_argument("--history", type=int, default=300, help="commits of co-change history to mine")
+    p.add_argument("--with-imports", action="store_true",
+                   help="also follow file-level imports edges when expanding")
+    p.add_argument("--weights", help="results JSON from `evaluate`")
+    p.add_argument("--out", help="write the markdown pack here")
+    p.add_argument("--json", help="write the machine-readable pack here")
+    p.add_argument("--print", dest="print_pack", action="store_true", help="print the pack itself")
+    p.add_argument("--top", type=int, default=10, help="evidence lines to summarise")
+    p.set_defaults(fn=cmd_evidence)
     p = sub.add_parser("rank", help="ranked impact list for one commit")
     _common(p)
     p.add_argument("--commit", default="HEAD")
